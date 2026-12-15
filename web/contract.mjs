@@ -23,16 +23,17 @@ function fields(record, names) {
     Object.keys(record).every(key=>names.includes(key)), 'Unexpected lineup fields');
 }
 function label(s, max=256) {
-  return typeof s==='string' && s.trim().length>0 && s.length<=max && !/[\u0000-\u001f\u007f]/u.test(s);
+  return typeof s==='string' && s.trim().length>0 && s.length<=max && !/\p{Cc}/u.test(s);
 }
 function interval(record, required=false) {
   const {startAt,endAt}=record;
-  const time=v=>Number.isSafeInteger(v) && v>0 && v<=253402300799999;
+  // The native viewer supports 2000 through 2099 for both schedule types.
+  const time=v=>Number.isSafeInteger(v) && v>=946684800000 && v<4102444800000;
   exact((!required && startAt===undefined) || time(startAt), 'Invalid start time');
   exact(endAt===undefined || (time(endAt) && (startAt===undefined || endAt>startAt)), 'Invalid end time');
 }
 function day(s) {
-  if (typeof s!=='string' || !/^\d{4}-\d{2}-\d{2}$/.test(s))return false;
+  if (typeof s!=='string' || !/^20\d{2}-\d{2}-\d{2}$/.test(s))return false;
   const d=new Date(s+'T00:00:00Z');
   return Number.isFinite(+d) && d.toISOString().slice(0,10)===s;
 }

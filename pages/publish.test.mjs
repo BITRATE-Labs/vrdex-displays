@@ -2,7 +2,7 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
-import {collect,isCurrent} from './publish.mjs';
+import {collect,isCurrent,releaseFiles} from './publish.mjs';
 import {validate,validateLineup,displayFile} from '../web/contract.mjs';
 
 const digest=bytes=>createHash('sha256').update(bytes).digest('hex');
@@ -97,6 +97,8 @@ test('event IDs, status, valid dates and time ranges are enforced before mirrori
   for (const change of [
     e=>e.push(e[0]),e=>e.length=0,e=>e[0].status='draft',e=>e[0].id='',
     e=>e[0].lineup[1].startAt=1.5,e=>delete e[0].startAt,e=>e[0].endAt=startAt,
+    e=>e[0].startAt=946684799999,e=>e[0].lineup[1].endAt=4102444800000,
+    e=>e[1].eventDate='1999-12-31',e=>e[1].eventDate='2100-01-01',
     e=>e[1].eventDate='2027-02-29',e=>e[0].lineup[0].displayLabel=' ',
     e=>e[0].lineup[0].url='x',e=>e[0].lineup[0].position=-1
   ]) {
@@ -129,4 +131,20 @@ test('bad approval, stale releases and removals in progress all prevent mixed pu
     if(url.endsWith('lineup-16.json'))directory.groups=[];
     return response;
   }));
+});
+
+test('an edit during publication retries from the new directory, never reusing the old data',async()=>{
+  const original=make();
+  const replacement=make([example()[1]]);
+  let reads=0;
+  const result=await releaseFiles((url,init)=>{
+    const current=++reads<=2?original:replacement;
+    return current.fetchFile(url,init);
+  },[0]);
+  assert.equal(reads,6);
+  assert.equal(result.get('lineup-16.json').equals(encode(replacement.body)),true);
+  assert.deepEqual(JSON.parse(result.get('display.json')),replacement.directory);
+  let failed=0;
+  await assert.rejects(releaseFiles(async()=>{failed++;return new Response(null,{status:503});},[0,0]));
+  assert.equal(failed,3);
 });

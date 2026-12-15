@@ -4,6 +4,7 @@ import {mkdir,writeFile,appendFile} from 'node:fs/promises';
 import {join} from 'node:path';
 import {pathToFileURL} from 'node:url';
 import {crc32} from 'node:zlib';
+import {setTimeout as wait} from 'node:timers/promises';
 import {displayFile,validate,validateLineup,MAX_LINEUP_BYTES} from '../web/contract.mjs';
 
 const wall='orbit-spawn';
@@ -109,10 +110,22 @@ export async function isCurrent(files,fetchFile=fetch,nonce=Date.now()) {
   return true;
 }
 
-export async function prepare(folder,enabled,fetchFile=fetch,skipUnchanged=false) {
+// Retry an entire snapshot so a save between the first and final read can
+// converge without blanking the display. Never merge files across attempts.
+export async function releaseFiles(fetchFile,delays=[]) {
+  for(let i=0;;i++) {
+    try { return await collect(fetchFile); }
+    catch(error) {
+      if(i>=delays.length)throw error;
+      await wait(delays[i]);
+    }
+  }
+}
+
+export async function prepare(folder,enabled,fetchFile=fetch,skipUnchanged=false,delays=[]) {
   let files=empty(),ok=true;
   if(enabled) {
-    try { files=await collect(fetchFile); }
+    try { files=await releaseFiles(fetchFile,delays); }
     catch { ok=false; } // Deploy an empty wall, then alert the publisher.
   }
   if(skipUnchanged && ok && await isCurrent(files,fetchFile))return {ok,unchanged:true,count:files.size-1};
@@ -124,7 +137,8 @@ export async function prepare(folder,enabled,fetchFile=fetch,skipUnchanged=false
 }
 
 if(process.argv[1]&&import.meta.url===pathToFileURL(process.argv[1]).href) {
-  const result=await prepare('_site',process.env.PUBLIC_EXPORT_ENABLED==='true',fetch,process.env.GITHUB_EVENT_NAME==='schedule');
+  const result=await prepare('_site',process.env.PUBLIC_EXPORT_ENABLED==='true',
+    fetch,process.env.GITHUB_EVENT_NAME==='schedule',[2500,7500]);
   if(process.env.GITHUB_OUTPUT)await appendFile(process.env.GITHUB_OUTPUT,
     'verified='+result.ok+'\nchanged='+(!result.unchanged)+'\n');
   if(!result.ok) {

@@ -1,6 +1,6 @@
 # VRDex world displays
 
-[Orbit’s display directory](https://bitrate-labs.github.io/vrdex-displays/orbit-spawn/display.json) lists the clubs available in the venue. Hosts can choose a club and event in the world. Each guest downloads the club’s schedule and sees the lineup in their local time. The schedule works even when the club has no posters.
+[Orbit’s display directory](https://bitrate-labs.github.io/vrdex-displays/orbit-spawn/display.json) lists the connected clubs. In an Orbit build with the display controls, hosts choose a club and event under **World Settings**. Each guest downloads the club’s schedule and sees the lineup in their local time. The schedule works even when the club has no posters.
 
 The world can use this address with VRChat’s default settings. See VRChat’s lists for [text](https://creators.vrchat.com/worlds/udon/string-loading/#trusted-urls) and [images](https://creators.vrchat.com/worlds/udon/image-loading/).
 
@@ -8,7 +8,7 @@ The world can use this address with VRChat’s default settings. See VRChat’s 
 
 VRDex decides what can be republished. This repository reads only its [approved public export](https://vrdex.net/api/v0/world-displays/orbit-spawn/pages/display.json). A GitHub Actions workflow checks for changes every ten minutes. GitHub can delay a run. Publication, caching and the world’s next refresh add time before guests see an edit.
 
-Each release contains one directory, one JSON file per available club schedule and any separately approved PNGs. The publisher verifies the release, club, event and file checksums before replacing the site. A removed event disappears from the next successful release. Caches can retain earlier versions, so only material approved for public redistribution belongs here.
+Each release contains one directory and one JSON file per available club schedule. The initial release covers published schedules only. Artwork needs separate approval. The publisher verifies the release, club, event and file checksums before replacing the site. An edit during publication triggers a fresh read. A removed event disappears from the next successful release. Caches can retain earlier versions, so only material approved for public redistribution belongs here.
 
 ## Operations
 
