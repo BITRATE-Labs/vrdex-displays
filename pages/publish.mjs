@@ -1,0 +1,134 @@
+// The workflow never accepts a caller-supplied URL, filename or media payload.
+import {createHash} from 'node:crypto';
+import {mkdir,writeFile,appendFile} from 'node:fs/promises';
+import {join} from 'node:path';
+import {pathToFileURL} from 'node:url';
+import {crc32} from 'node:zlib';
+import {displayFile,validate,validateLineup,MAX_LINEUP_BYTES} from '../web/contract.mjs';
+
+const wall='orbit-spawn';
+const source='https://vrdex.net/api/v0/world-displays/'+wall+'/pages/';
+const site='https://bitrate-labs.github.io/vrdex-displays/'+wall+'/';
+const sha=data=>createHash('sha256').update(data).digest('hex');
+const must=ok=>{if(!ok)throw new Error('Could not confirm an approved display release');};
+const empty=()=>new Map([['display.json',Buffer.from(JSON.stringify({version:1,display:wall,groups:[]}))]]);
+
+function checkPNG(bytes,width,height) {
+  must(bytes.length>=45 && bytes.subarray(0,8).equals(Buffer.from('89504e470d0a1a0a','hex')));
+  let idat=false;
+  for(let i=8;i+12<=bytes.length;) {
+    const n=bytes.readUInt32BE(i),end=i+12+n;
+    must(end<=bytes.length && crc32(bytes.subarray(i+4,end-4))===bytes.readUInt32BE(end-4));
+    const type=bytes.toString('latin1',i+4,i+8);
+    if(i===8) {
+      must(type==='IHDR' && n===13 && bytes.readUInt32BE(16)===width && bytes.readUInt32BE(20)===height);
+    } else if(type==='IEND') {
+      must(idat && n===0 && end===bytes.length);
+      return;
+    } else if(type==='IDAT')idat ||= n>0;
+    else must(type==='pHYs' && n===9);
+    i=end;
+  }
+  must(false);
+}
+
+async function boundedBytes(r,ceiling) {
+  must(Number(r.headers.get('content-length'))<=ceiling);
+  const parts=[];
+  let size=0;
+  for await(const part of r.body) {
+    size+=part.length;
+    must(size<=ceiling);
+    parts.push(part);
+  }
+  return Buffer.concat(parts);
+}
+
+const request=()=>({cache:'no-store',redirect:'error',signal:AbortSignal.timeout(30000),
+  headers:{'accept-encoding':'identity'}});
+async function read(fetchFile,name,release) {
+  const r=await fetchFile(source+name,request());
+  const h=r.headers, json=name.endsWith('.json');
+  const cache=h.get('cache-control')||'';
+  must(r.status===200 && !r.redirected && h.get('x-vrdex-public-mirror')==='approved');
+  must(/\bpublic\b/i.test(cache) && !/\b(private|no-store)\b/i.test(cache));
+  must(h.get('content-type')?.split(';')[0]===(json?'application/json':'image/png'));
+  const bytes=await boundedBytes(r,name==='display.json'?16384:json?MAX_LINEUP_BYTES:16*1024*1024);
+  const hash=sha(bytes);
+  must(h.get('etag')==='"'+hash+'"' && h.get('x-vrdex-release')===(release||hash));
+  return bytes;
+}
+
+export async function collect(fetchFile=fetch) {
+  const index=await read(fetchFile,'display.json');
+  const release=sha(index);
+  const doc=validate(JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(index)),{key:wall,slots:Array(13)});
+  // Reconstruct the public schema to avoid forwarding internal properties.
+  const out={version:1,display:wall,groups:[]}, files=new Map();
+  for(const {name,code,slot,revision,prints,featured,gallery,lineup} of doc.groups) {
+    const group={code,name,slot,revision,featured,gallery,prints};
+    if(lineup) {
+      const {bank,communitySlug,revision:rev}=lineup;
+      group.lineup={bank,communitySlug,revision:rev};
+      const file=displayFile('lineup',bank);
+      const raw=await read(fetchFile,file,release);
+      const data=validateLineup(JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(raw)),wall,group);
+      const canonical={version:1,display:wall,code,slot,communitySlug,events:data.events};
+      must(sha(JSON.stringify(canonical)).slice(0,24).toUpperCase()===rev);
+      // Re-serialize after validating every field so duplicate properties from
+      // a malformed response cannot be interpreted differently by Udon.
+      files.set(file,Buffer.from(JSON.stringify(data)));
+    }
+    const hashes=[];
+    for(const [kind,[bank,w,h]] of [['featured',featured],['gallery',gallery]]) {
+      if(!bank) {hashes.push('');continue;}
+      const file=displayFile(kind,bank);
+      const data=await read(fetchFile,file,release);
+      checkPNG(data,w,h);
+      hashes.push(sha(data).toUpperCase());
+      files.set(file,data);
+    }
+    if(featured[0]||gallery[0])must(sha(JSON.stringify([slot,prints,...hashes])).slice(0,24).toUpperCase()===revision);
+    out.groups.push(group);
+  }
+  // A withdrawal or replacement during the export invalidates the whole job.
+  must((await read(fetchFile,'display.json',release)).equals(index));
+  files.set('display.json',Buffer.from(JSON.stringify(out)));
+  return files;
+}
+
+// A directory can name the same bank again after two edits. Compare actual
+// published files as well, using a fresh read to avoid comparing to a stale CDN.
+export async function isCurrent(files,fetchFile=fetch,nonce=Date.now()) {
+  for(const [name,expected] of [...files].reverse()) {
+    try {
+      const r=await fetchFile(site+name+'?check='+nonce,request());
+      if(r.status!==200 || r.redirected || !(await boundedBytes(r,expected.length)).equals(expected))return false;
+    } catch {return false;}
+  }
+  return true;
+}
+
+export async function prepare(folder,enabled,fetchFile=fetch,skipUnchanged=false) {
+  let files=empty(),ok=true;
+  if(enabled) {
+    try { files=await collect(fetchFile); }
+    catch { ok=false; } // Deploy an empty wall, then alert the publisher.
+  }
+  if(skipUnchanged && ok && await isCurrent(files,fetchFile))return {ok,unchanged:true,count:files.size-1};
+  // A fresh root is mandatory. No stale artifact or repository files can slip in.
+  await mkdir(folder);
+  await mkdir(join(folder,wall));
+  for(const [name,bytes] of files)await writeFile(join(folder,wall,name),bytes,{flag:'wx'});
+  return {ok,count:files.size-1};
+}
+
+if(process.argv[1]&&import.meta.url===pathToFileURL(process.argv[1]).href) {
+  const result=await prepare('_site',process.env.PUBLIC_EXPORT_ENABLED==='true',fetch,process.env.GITHUB_EVENT_NAME==='schedule');
+  if(process.env.GITHUB_OUTPUT)await appendFile(process.env.GITHUB_OUTPUT,
+    'verified='+result.ok+'\nchanged='+(!result.unchanged)+'\n');
+  if(!result.ok) {
+    console.error('No confirmed public release. Prepared the empty directory.');
+    if(!process.env.GITHUB_OUTPUT)process.exitCode=1;
+  } else console.log(result.unchanged?'The public files are current.':'Verified the directory and '+result.count+' public files.');
+}
