@@ -7,7 +7,7 @@ on:
   # VRDex need not hold repository credentials. Compare the approved export
   # with the live files before spending a deployment on an unchanged display.
   schedule:
-    - cron: '4,14,24,34,44,54 * * * *'
+    - cron: '3-59/10 * * * *'
 
 # Fetch the current release after taking the lock. Never deploy event payloads.
 concurrency:
