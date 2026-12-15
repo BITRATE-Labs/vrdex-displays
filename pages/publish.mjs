@@ -3,7 +3,7 @@ import {createHash} from 'node:crypto';
 import {mkdir,writeFile,appendFile} from 'node:fs/promises';
 import {join} from 'node:path';
 import {pathToFileURL} from 'node:url';
-import {crc32} from 'node:zlib';
+import {crc32,inflateSync} from 'node:zlib';
 import {setTimeout as wait} from 'node:timers/promises';
 import {displayFile,validate,validateLineup,MAX_LINEUP_BYTES} from '../web/contract.mjs';
 
@@ -11,23 +11,44 @@ const wall='orbit-spawn';
 const source='https://vrdex.net/api/v0/world-displays/'+wall+'/pages/';
 const site='https://bitrate-labs.github.io/vrdex-displays/'+wall+'/';
 const sha=data=>createHash('sha256').update(data).digest('hex');
+const emptyArt=sha('[]').slice(0,24).toUpperCase();
 const must=ok=>{if(!ok)throw new Error('Could not confirm an approved display release');};
 const empty=()=>new Map([['display.json',Buffer.from(JSON.stringify({version:1,display:wall,groups:[]}))]]);
 
-function checkPNG(bytes,width,height) {
-  must(bytes.length>=45 && bytes.subarray(0,8).equals(Buffer.from('89504e470d0a1a0a','hex')));
-  let idat=false;
+export const MAX_PNG_BYTES=4_300_000;
+// The exporter flattens WebP originals onto white. Detailed sheets may be
+// quantized to fit the HTTP response limit. Accept only these two encodings.
+export function checkPNG(bytes,width,height) {
+  must(Number.isInteger(width) && Number.isInteger(height) && width>0 && height>0 && width<=2048 && height<=2048);
+  must(bytes.length>=45 && bytes.length<=MAX_PNG_BYTES && bytes.subarray(0,8).equals(Buffer.from('89504e470d0a1a0a','hex')));
+  let indexed=false,palette=false,physical=false;
+  const data=[];
   for(let i=8;i+12<=bytes.length;) {
     const n=bytes.readUInt32BE(i),end=i+12+n;
     must(end<=bytes.length && crc32(bytes.subarray(i+4,end-4))===bytes.readUInt32BE(end-4));
     const type=bytes.toString('latin1',i+4,i+8);
     if(i===8) {
       must(type==='IHDR' && n===13 && bytes.readUInt32BE(16)===width && bytes.readUInt32BE(20)===height);
+      indexed=bytes[25]===3;
+      must(bytes[24]===8 && (indexed || bytes[25]===2) && !bytes[26] && !bytes[27] && !bytes[28]);
+    } else if(type==='PLTE') {
+      must(indexed && !palette && !data.length && n>0 && n<=768 && n%3===0);
+      palette=true;
+    } else if(type==='pHYs') {
+      must(!physical && !data.length && n===9);
+      physical=true;
+    } else if(type==='IDAT') {
+      must(!indexed || palette);
+      data.push(bytes.subarray(i+8,end-4));
     } else if(type==='IEND') {
-      must(idat && n===0 && end===bytes.length);
+      must(data.length && n===0 && end===bytes.length);
+      const stride=1+width*(indexed?1:3);
+      const compressed=Buffer.concat(data);
+      const decoded=inflateSync(compressed,{maxOutputLength:stride*height,info:true});
+      must(decoded.engine.bytesWritten===compressed.length && decoded.buffer.length===stride*height);
+      for(let row=0;row<height;row++)must(decoded.buffer[row*stride]<=4);
       return;
-    } else if(type==='IDAT')idat ||= n>0;
-    else must(type==='pHYs' && n===9);
+    } else must(false);
     i=end;
   }
   must(false);
@@ -53,20 +74,37 @@ async function read(fetchFile,name,release) {
   const cache=h.get('cache-control')||'';
   must(r.status===200 && !r.redirected && h.get('x-vrdex-public-mirror')==='approved');
   must(/\bpublic\b/i.test(cache) && !/\b(private|no-store)\b/i.test(cache));
+  must(/\bno-cache\b/i.test(cache) || (/\bmax-age\s*=\s*0\b/i.test(cache) && /\bmust-revalidate\b/i.test(cache)));
   must(h.get('content-type')?.split(';')[0]===(json?'application/json':'image/png'));
-  const bytes=await boundedBytes(r,name==='display.json'?16384:json?MAX_LINEUP_BYTES:16*1024*1024);
+  const bytes=await boundedBytes(r,name==='display.json'?16384:json?MAX_LINEUP_BYTES:MAX_PNG_BYTES);
   const hash=sha(bytes);
   must(h.get('etag')==='"'+hash+'"' && h.get('x-vrdex-release')===(release||hash));
   return bytes;
 }
 
-export async function collect(fetchFile=fetch) {
+// VRDex derives the art revision from the ordered source hashes and sizes.
+// Only the release digest and strong file ETags refer to the actual exports.
+async function artwork(group,fetchFile,release) {
+  const images=new Map();
+  for(const kind of ['featured','gallery']) {
+    const [bank,w,h]=group[kind];
+    if(!bank)continue;
+    const file=displayFile(kind,bank);
+    const data=await read(fetchFile,file,release);
+    checkPNG(data,w,h);
+    images.set(file,data);
+  }
+  return images;
+}
+
+export async function collect(fetchFile=fetch,omitted=null) {
   const index=await read(fetchFile,'display.json');
   const release=sha(index);
   const doc=validate(JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(index)),{key:wall,slots:Array(13)});
   // Reconstruct the public schema to avoid forwarding internal properties.
   const out={version:1,display:wall,groups:[]}, files=new Map();
   for(const {name,code,slot,revision,prints,featured,gallery,lineup} of doc.groups) {
+    must((revision===emptyArt)===(!featured[0] && !gallery[0]));
     const group={code,name,slot,revision,featured,gallery,prints};
     if(lineup) {
       const {bank,communitySlug,revision:rev}=lineup;
@@ -80,16 +118,18 @@ export async function collect(fetchFile=fetch) {
       // a malformed response cannot be interpreted differently by Udon.
       files.set(file,Buffer.from(JSON.stringify(data)));
     }
-    const hashes=[];
-    for(const [kind,[bank,w,h]] of [['featured',featured],['gallery',gallery]]) {
-      if(!bank) {hashes.push('');continue;}
-      const file=displayFile(kind,bank);
-      const data=await read(fetchFile,file,release);
-      checkPNG(data,w,h);
-      hashes.push(sha(data).toUpperCase());
-      files.set(file,data);
+    try {
+      const images=await artwork(group,fetchFile,release);
+      for(const [file,bytes] of images)files.set(file,bytes);
+    } catch(error) {
+      // Only the final, fully revalidated attempt may degrade to text.
+      // Never publish a partial pair or borrow art from a previous release.
+      if(!omitted)throw error;
+      omitted.push(slot);
+      if(!lineup)continue;
+      group.revision=emptyArt;
+      group.featured=[0,0,0];group.gallery=[0,0,0];group.prints=Array(48).fill(0);
     }
-    if(featured[0]||gallery[0])must(sha(JSON.stringify([slot,prints,...hashes])).slice(0,24).toUpperCase()===revision);
     out.groups.push(group);
   }
   // A withdrawal or replacement during the export invalidates the whole job.
@@ -112,9 +152,9 @@ export async function isCurrent(files,fetchFile=fetch,nonce=Date.now()) {
 
 // Retry an entire snapshot so a save between the first and final read can
 // converge without blanking the display. Never merge files across attempts.
-export async function releaseFiles(fetchFile,delays=[]) {
+export async function releaseFiles(fetchFile,delays=[],omitted=null) {
   for(let i=0;;i++) {
-    try { return await collect(fetchFile); }
+    try { return await collect(fetchFile,i===delays.length?omitted:null); }
     catch(error) {
       if(i>=delays.length)throw error;
       await wait(delays[i]);
@@ -124,8 +164,9 @@ export async function releaseFiles(fetchFile,delays=[]) {
 
 export async function prepare(folder,enabled,fetchFile=fetch,skipUnchanged=false,delays=[]) {
   let files=empty(),ok=true;
+  const omitted=[];
   if(enabled) {
-    try { files=await releaseFiles(fetchFile,delays); }
+    try { files=await releaseFiles(fetchFile,delays,omitted);ok=omitted.length===0; }
     catch { ok=false; } // Deploy an empty wall, then alert the publisher.
   }
   if(skipUnchanged && ok && await isCurrent(files,fetchFile))return {ok,unchanged:true,count:files.size-1};
@@ -133,7 +174,7 @@ export async function prepare(folder,enabled,fetchFile=fetch,skipUnchanged=false
   await mkdir(folder);
   await mkdir(join(folder,wall));
   for(const [name,bytes] of files)await writeFile(join(folder,wall,name),bytes,{flag:'wx'});
-  return {ok,count:files.size-1};
+  return {ok,count:files.size-1,...(omitted.length && files.size>1 ? {omitted}: {})};
 }
 
 if(process.argv[1]&&import.meta.url===pathToFileURL(process.argv[1]).href) {
@@ -142,7 +183,8 @@ if(process.argv[1]&&import.meta.url===pathToFileURL(process.argv[1]).href) {
   if(process.env.GITHUB_OUTPUT)await appendFile(process.env.GITHUB_OUTPUT,
     'verified='+result.ok+'\nchanged='+(!result.unchanged)+'\n');
   if(!result.ok) {
-    console.error('No confirmed public release. Prepared the empty directory.');
+    console.error(result.omitted?'Withheld unverified artwork at slots '+result.omitted.join(', ')+'. Other verified files retained.'
+      :'No confirmed public release. Prepared the empty directory.');
     if(!process.env.GITHUB_OUTPUT)process.exitCode=1;
   } else console.log(result.unchanged?'The public files are current.':'Verified the directory and '+result.count+' public files.');
 }

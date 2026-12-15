@@ -2,7 +2,11 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
-import {collect,isCurrent,releaseFiles} from './publish.mjs';
+import {crc32,deflateSync} from 'node:zlib';
+import {mkdtemp,readFile,readdir,rm} from 'node:fs/promises';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import {checkPNG,collect,isCurrent,prepare,releaseFiles} from './publish.mjs';
 import {validate,validateLineup,displayFile} from '../web/contract.mjs';
 
 const digest=bytes=>createHash('sha256').update(bytes).digest('hex');
@@ -147,4 +151,137 @@ test('an edit during publication retries from the new directory, never reusing t
   let failed=0;
   await assert.rejects(releaseFiles(async()=>{failed++;return new Response(null,{status:503});},[0,0]));
   assert.equal(failed,3);
+});
+
+// Generate tiny binary fixtures in memory. No organizer originals or rendered
+// poster assets belong in the publisher repository.
+function chunk(type,data) {
+  const packet=Buffer.alloc(data.length+12);
+  packet.writeUInt32BE(data.length);
+  packet.write(type,4,4,'ascii');
+  data.copy(packet,8);
+  packet.writeUInt32BE(crc32(packet.subarray(4,-4)),packet.length-4);
+  return packet;
+}
+function png({indexed=false,red=31,extra=[],palette=indexed,pixels,compressed}={}) {
+  const header=Buffer.from([0,0,0,2,0,0,0,1,8,indexed?3:2,0,0,0]);
+  const colours=Buffer.from([red,32,36,40,6,4]);
+  const raw=pixels??(indexed?Buffer.from([0,0,1]):Buffer.concat([Buffer.from([0]),colours]));
+  return Buffer.concat([Buffer.from('89504e470d0a1a0a','hex'),chunk('IHDR',header),
+    ...(palette?[chunk('PLTE',colours)]:[]),...extra,
+    chunk('IDAT',compressed??deflateSync(raw)),chunk('IEND',Buffer.alloc(0))]);
+}
+
+function wall(red=31) {
+  const {group,body,directory}=make();
+  group.featured=[15,2,1];
+  group.gallery=[15,2,1];
+  group.prints.splice(44,4,0,0,2,1);
+  group.revision=revision([[digest('original'+red),2,1],...Array(11).fill(null),[digest('other'),2,1]]);
+  const images=new Map([['featured-15.png',png({red})],['gallery-15.png',png({indexed:true})]]);
+  const get=async(url,opts)=>{
+    assert.equal(opts.redirect,'error');
+    assert.equal(opts.cache,'no-store');
+    const root='https://vrdex.net/api/v0/world-displays/orbit-spawn/pages/';
+    assert.ok(url.startsWith(root));
+    const name=url.slice(root.length);
+    const data=name==='display.json'?encode(directory):name==='lineup-16.json'?encode(body):images.get(name);
+    if(!data)return new Response(null,{status:404});
+    return new Response(data,{headers:{
+      'Content-Type':name.endsWith('.json')?'application/json':'image/png',
+      'Cache-Control':'public, max-age=0, must-revalidate','ETag':'"'+digest(data)+'"',
+      'X-VRDex-Public-Mirror':'approved','X-VRDex-Release':digest(encode(directory))
+    }});
+  };
+  return {get,group,images,directory};
+}
+
+test('one source layout stamp covers RGB and indexed PNGs independently of the lineup',async()=>{
+  const {get,group,images}=wall();
+  const full=await collect(get);
+  assert.deepEqual(JSON.parse(full.get('display.json')).groups,[group]);
+  assert.ok(full.has('lineup-16.json'));
+  for(const [name,data] of images)assert.deepEqual(full.get(name),data);
+  delete group.lineup;
+  const artOnly=await collect(get);
+  assert.deepEqual([...artOnly.keys()],['featured-15.png','gallery-15.png','display.json']);
+  group.featured=[0,0,0];group.revision=revision(['only gallery']);
+  assert.deepEqual([...(await collect(get)).keys()],['gallery-15.png','display.json']);
+  group.featured=[16,2,1];await assert.rejects(collect(get));
+  group.featured=[15,1537,1];await assert.rejects(collect(get));
+  group.featured=[15,1,1];await assert.rejects(collect(get));
+  group.featured=[15,2,1];group.revision=revision([]);await assert.rejects(collect(get));
+});
+
+test('poster approval, exact release, cache revalidation and per-file SHA must all agree',async()=>{
+  for(const [name,value] of [['X-VRDex-Public-Mirror',''],['X-VRDex-Release','f'.repeat(64)],
+    ['Cache-Control','public, max-age=600'],['Cache-Control','private, no-store'],
+    ['Content-Type','image/webp'],['ETag','W/"stale"'],['Content-Length','4300001']]){
+    const {get}=wall();
+    await assert.rejects(collect(async(url,opts)=>{
+      const r=await get(url,opts);
+      if(url.endsWith('gallery-15.png'))r.headers.set(name,value);
+      return r;
+    }));
+  }
+  const {get}=wall();
+  await assert.rejects(collect(async(url,opts)=>{
+    const r=await get(url,opts);
+    return url.endsWith('featured-15.png')?new Response(png({red:1}),{headers:r.headers}):r;
+  }));
+});
+
+test('PNG integrity includes size, palette, scanlines and metadata',()=>{
+  for(const bytes of [png({indexed:true,palette:false}),png({palette:true}),
+    png({extra:[chunk('tEXt',Buffer.from('unapproved metadata'))]}),
+    png({pixels:Buffer.from([0])}),png({pixels:Buffer.alloc(7,5)}),
+    png({pixels:Buffer.alloc(10)}),png({compressed:Buffer.from([0])}),
+    Buffer.concat([png(),Buffer.from([0])]),Buffer.alloc(4_300_001)])
+    assert.throws(()=>checkPNG(bytes,2,1));
+});
+
+test('changed pixels at a reused bank are refreshed even with a current directory',async()=>{
+  const current=await collect(wall(10).get);
+  const edited=await collect(wall(20).get);
+  const host=async url=>new Response(current.get(new URL(url).pathname.split('/').pop()));
+  current.set('display.json',edited.get('display.json'));
+  assert.equal(await isCurrent(edited,host),false);
+  current.set('featured-15.png',edited.get('featured-15.png'));
+  assert.equal(await isCurrent(edited,host),true);
+});
+
+test('a withdrawn gallery during download discards the pair and retries the new release',async()=>{
+  const first=wall(),next=make();
+  let changed=false;
+  const files=await releaseFiles(async(url,opts)=>{
+    const r=await (changed?next.fetchFile:first.get)(url,opts);
+    if(url.endsWith('gallery-15.png'))changed=true;
+    return r;
+  },[0]);
+  assert.ok(changed);
+  assert.deepEqual([...files.keys()],['lineup-16.json','display.json']);
+  assert.deepEqual(JSON.parse(files.get('display.json')),next.directory);
+});
+
+test('persistent art failure drops only the affected pair, with no stale files or unverified schedule',async()=>{
+  const {get,images,directory,group}=wall();
+  const other={...group,slot:1,code:'OTHER',featured:[1,2,1],gallery:[0,0,0],
+    prints:Array(48).fill(0),revision:revision(['other'])};
+  delete other.lineup;
+  directory.groups.push(other);
+  images.set('featured-01.png',png());
+  images.delete('gallery-15.png');
+  await assert.rejects(collect(get));
+  const dir=await mkdtemp(join(tmpdir(),'wall-check-'));
+  try {
+    const root=join(dir,'output');
+    const result=await prepare(root,true,get,false,[0]);
+    assert.deepEqual(result,{ok:false,count:2,omitted:[8]});
+    const folder=join(root,display);
+    assert.deepEqual((await readdir(folder)).sort(),['display.json','featured-01.png','lineup-16.json']);
+    const doc=validate(JSON.parse(await readFile(join(folder,'display.json'))),layout);
+    assert.deepEqual(doc.groups,[make().group,other]);
+    const selected=await collect(make().fetchFile);
+    assert.deepEqual(await readFile(join(folder,'lineup-16.json')),selected.get('lineup-16.json'));
+  } finally { await rm(dir,{recursive:true,force:true}); }
 });

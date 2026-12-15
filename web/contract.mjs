@@ -115,7 +115,7 @@ export function validate(doc, layout) {
     exact(typeof g.name === 'string' && g.name.trim().length && g.name.length<=48 && !/[<>\u0000-\u001f]/.test(g.name), 'Invalid group name');
     exact(Number.isInteger(g.slot) && g.slot>=1 && g.slot<=MAX_GROUPS && !used.has(g.slot),'Group slot must be unique');
     used.add(g.slot);
-    exact(typeof g.revision === 'string' && /^[0-9A-F]{8,64}$/.test(g.revision),'Invalid revision');
+    exact(typeof g.revision === 'string' && /^[0-9A-F]{24}$/.test(g.revision),'Invalid revision');
     if (g.lineup !== undefined) {
       const {bank,communitySlug,revision} = g.lineup;
       exact(Number.isInteger(bank) && Math.ceil(bank/2)===g.slot, 'Lineup outside its group');
@@ -126,6 +126,8 @@ export function validate(doc, layout) {
       const [bank,w,h] = ref;
       exact(bank===0 ? !w && !h : Math.ceil(bank/2)===g.slot && w>0 && h>0, 'Image outside its group');
     }
+    exact(g.featured[1]<=1536 && g.featured[2]<=1536,'Feature exceeds the display limit');
+    exact(!g.featured[0] || !g.gallery[0] || g.featured[0]===g.gallery[0],'Inconsistent art banks');
     const rec=g.prints;
     exact(Array.isArray(rec) && rec.length===4*(layout.slots.length-1) && rec.every(i=>Number.isInteger(i)&&i>=0&&i<=2048), 'Invalid print list');
     const usedRects = [];

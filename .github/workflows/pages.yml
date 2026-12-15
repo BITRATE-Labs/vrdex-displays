@@ -61,8 +61,8 @@ jobs:
     steps:
       - uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
         id: publish
-      - name: Flag a failed verification after clearing the wall
+      - name: Report withheld files after deployment
         if: needs.prepare.outputs.verified != 'true'
         run: |
-          echo "::error::No verified public export. The display was cleared."
+          echo "::error::Verification failed. Only confirmed public files were deployed. See the prepare job."
           exit 1
