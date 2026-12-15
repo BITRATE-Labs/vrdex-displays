@@ -69,7 +69,11 @@ async function boundedBytes(r,ceiling) {
 const request=()=>({cache:'no-store',redirect:'error',signal:AbortSignal.timeout(30000),
   headers:{'accept-encoding':'identity'}});
 async function read(fetchFile,name,release) {
-  const r=await fetchFile(source+name,request());
+  const opts=request();
+  // Image and directory requests may reach separate workers. An image worker
+  // can reuse its snapshot label only if it matches the directory we read.
+  if(name.endsWith('.png'))opts.headers['x-vrdex-release']=release;
+  const r=await fetchFile(source+name,opts);
   const h=r.headers, json=name.endsWith('.json');
   const cache=h.get('cache-control')||'';
   must(r.status===200 && !r.redirected && h.get('x-vrdex-public-mirror')==='approved');

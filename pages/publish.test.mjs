@@ -196,6 +196,31 @@ function wall(red=31) {
   return {get,group,images,directory};
 }
 
+test('only approved image requests carry the exact directory digest, including after retry',async()=>{
+  const previous=wall(8),current=wall(9);
+  let snapshot=previous;
+  const seen=[];
+  const files=await releaseFiles(async(url,opts)=>{
+    const tag=new Headers(opts.headers).get('x-vrdex-release');
+    if(!url.endsWith('.png')){
+      assert.equal(tag,null);
+      return snapshot.get(url,opts);
+    }
+    seen.push(tag);
+    if(snapshot===previous){
+      snapshot=current;
+      return new Response(null,{status:503});
+    }
+    return snapshot.get(url,opts);
+  },[0]);
+  const digestOf=source=>digest(encode(source.directory));
+  assert.deepEqual(seen,[digestOf(previous),digestOf(current),digestOf(current)]);
+  assert.ok(await isCurrent(files,async(url,opts)=>{
+    assert.equal(new Headers(opts.headers).get('x-vrdex-release'),null);
+    return new Response(files.get(new URL(url).pathname.split('/').pop()));
+  }));
+});
+
 test('one source layout stamp covers RGB and indexed PNGs independently of the lineup',async()=>{
   const {get,group,images}=wall();
   const full=await collect(get);
