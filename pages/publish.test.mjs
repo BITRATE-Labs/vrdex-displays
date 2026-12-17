@@ -310,3 +310,37 @@ test('persistent art failure drops only the affected pair, with no stale files o
     assert.deepEqual(await readFile(join(folder,'lineup-16.json')),selected.get('lineup-16.json'));
   } finally { await rm(dir,{recursive:true,force:true}); }
 });
+
+test('each group must have its own code and display slot',()=>{
+  const {directory,group}=make();
+  const second=structuredClone(group);
+  directory.groups.push(second);
+  assert.throws(()=>validate(directory,layout),/duplicate group code/);
+  second.code='NEXT';
+  assert.throws(()=>validate(directory,layout),/slot must be unique/);
+  second.slot=1;
+  second.lineup.bank=2;
+  assert.equal(validate(directory,layout),directory);
+});
+
+test('prints can share an edge but cannot overlap or extend beyond their gallery',()=>{
+  const {directory,group}=wall();
+  group.prints.splice(40,8,0,0,1,1,1,0,1,1);
+  assert.equal(validate(directory,layout),directory);
+  group.prints[44]=0;
+  assert.throws(()=>validate(directory,layout),/Prints overlap/);
+  group.prints[44]=2;
+  assert.throws(()=>validate(directory,layout),/Print outside gallery/);
+});
+
+test('PNG data may span chunks but must end after the final row',()=>{
+  const meta=chunk('pHYs',Buffer.alloc(9));
+  const raw=deflateSync(Buffer.from([0,31,32,36,40,6,4]));
+  const header=png().subarray(0,33);
+  const chunks=[header,meta,chunk('IDAT',raw.subarray(0,3)),chunk('IDAT',raw.subarray(3))];
+  const end=chunk('IEND',Buffer.alloc(0));
+  assert.doesNotThrow(()=>checkPNG(Buffer.concat([...chunks,end]),2,1));
+  assert.throws(()=>checkPNG(Buffer.concat(chunks),2,1));
+  assert.throws(()=>checkPNG(Buffer.concat([...chunks,meta,end]),2,1));
+  assert.throws(()=>checkPNG(png({extra:[meta,meta]}),2,1));
+});
