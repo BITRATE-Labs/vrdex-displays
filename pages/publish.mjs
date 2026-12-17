@@ -21,35 +21,58 @@ export const MAX_PNG_BYTES=4_300_000;
 export function checkPNG(bytes,width,height) {
   must(Number.isInteger(width) && Number.isInteger(height) && width>0 && height>0 && width<=2048 && height<=2048);
   must(bytes.length>=45 && bytes.length<=MAX_PNG_BYTES && bytes.subarray(0,8).equals(Buffer.from('89504e470d0a1a0a','hex')));
-  let indexed=false,palette=false,physical=false;
-  const data=[];
-  for(let i=8;i+12<=bytes.length;) {
-    const n=bytes.readUInt32BE(i),end=i+12+n;
-    must(end<=bytes.length && crc32(bytes.subarray(i+4,end-4))===bytes.readUInt32BE(end-4));
-    const type=bytes.toString('latin1',i+4,i+8);
-    if(i===8) {
-      must(type==='IHDR' && n===13 && bytes.readUInt32BE(16)===width && bytes.readUInt32BE(20)===height);
-      indexed=bytes[25]===3;
-      must(bytes[24]===8 && (indexed || bytes[25]===2) && !bytes[26] && !bytes[27] && !bytes[28]);
-    } else if(type==='PLTE') {
-      must(indexed && !palette && !data.length && n>0 && n<=768 && n%3===0);
-      palette=true;
-    } else if(type==='pHYs') {
-      must(!physical && !data.length && n===9);
-      physical=true;
-    } else if(type==='IDAT') {
-      must(!indexed || palette);
-      data.push(bytes.subarray(i+8,end-4));
-    } else if(type==='IEND') {
-      must(data.length && n===0 && end===bytes.length);
-      const stride=1+width*(indexed?1:3);
-      const compressed=Buffer.concat(data);
-      const decoded=inflateSync(compressed,{maxOutputLength:stride*height,info:true});
-      must(decoded.engine.bytesWritten===compressed.length && decoded.buffer.length===stride*height);
-      for(let row=0;row<height;row++)must(decoded.buffer[row*stride]<=4);
-      return;
-    } else must(false);
-    i=end;
+  const header=pngChunk(bytes,8);
+  const indexed=checkHeader(header,width,height);
+  const compressed=imageData(bytes,header.end,indexed);
+  const stride=1+width*(indexed?1:3);
+  const decoded=inflateSync(compressed,{maxOutputLength:stride*height,info:true});
+  must(decoded.engine.bytesWritten===compressed.length && decoded.buffer.length===stride*height);
+  for(let row=0;row<height;row++)must(decoded.buffer[row*stride]<=4);
+}
+
+function pngChunk(bytes,offset) {
+  const length=bytes.readUInt32BE(offset),end=offset+12+length;
+  must(end<=bytes.length && crc32(bytes.subarray(offset+4,end-4))===bytes.readUInt32BE(end-4));
+  return {
+    type:bytes.toString('latin1',offset+4,offset+8),
+    data:bytes.subarray(offset+8,end-4),
+    end
+  };
+}
+
+function checkHeader({type,data},width,height) {
+  must(type==='IHDR' && data.length===13 && data.readUInt32BE(0)===width && data.readUInt32BE(4)===height);
+  const indexed=data[9]===3;
+  must(data[8]===8 && (indexed || data[9]===2) && !data[10] && !data[11] && !data[12]);
+  return indexed;
+}
+
+function imageData(bytes,offset,indexed) {
+  let palette=false,physical=false;
+  const parts=[];
+  while(offset+12<=bytes.length) {
+    const {type,data,end}=pngChunk(bytes,offset);
+    switch(type) {
+      case 'PLTE':
+        must(indexed && !palette && !parts.length);
+        must(data.length>0 && data.length<=768 && data.length%3===0);
+        palette=true;
+        break;
+      case 'pHYs':
+        must(!physical && !parts.length && data.length===9);
+        physical=true;
+        break;
+      case 'IDAT':
+        must(!indexed || palette);
+        parts.push(data);
+        break;
+      case 'IEND':
+        must(parts.length && !data.length && end===bytes.length);
+        return Buffer.concat(parts);
+      default:
+        must(false);
+    }
+    offset=end;
   }
   must(false);
 }

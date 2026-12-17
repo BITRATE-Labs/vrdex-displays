@@ -37,31 +37,40 @@ function day(s) {
   const d=new Date(s+'T00:00:00Z');
   return Number.isFinite(+d) && d.toISOString().slice(0,10)===s;
 }
+function validateSets(lineup) {
+  exact(Array.isArray(lineup) && lineup.length<=64, 'Invalid set list');
+  for (const set of lineup) {
+    fields(set,['displayLabel','position','startAt','endAt']);
+    exact(label(set.displayLabel) && Number.isSafeInteger(set.position) && set.position>=0, 'Invalid set');
+    interval(set);
+  }
+}
+function validateSchedule(event) {
+  const dated=event.scheduleKind==='date_only';
+  exact((dated || event.scheduleKind==='timed') &&
+    ((!dated && event.eventDate===undefined) || day(event.eventDate)), 'Invalid schedule');
+  interval(event,!dated);
+}
+function validateEvents(events, communitySlug) {
+  exact(Array.isArray(events) && events.length>0 && events.length<=32, 'Invalid event count');
+  const ids=new Set(), slugs=new Set();
+  for (const event of events) {
+    fields(event,['id','slug','communitySlug','communityName','title','status','scheduleKind','startAt','endAt','eventDate','lineup']);
+    exact(identifier(event.id) && identifier(event.slug) && !ids.has(event.id) &&
+      !slugs.has(event.slug) && event.communitySlug===communitySlug, 'Invalid or duplicate event');
+    ids.add(event.id); slugs.add(event.slug);
+    exact(event.status==='scheduled' && label(event.communityName,160) && label(event.title), 'Invalid event details');
+    validateSchedule(event);
+    validateSets(event.lineup);
+  }
+}
 export function validateLineup(file, display, group) {
   fields(file,['version','display','code','slot','communitySlug','displayRevision','events']);
   const ref=group.lineup;
   exact(ref && file.version===1 && file.display===display && file.code===group.code &&
     file.slot===group.slot && file.communitySlug===ref.communitySlug &&
     file.displayRevision===ref.revision, 'Lineup and directory disagree');
-  exact(Array.isArray(file.events) && file.events.length>0 && file.events.length<=32, 'Invalid event count');
-  const ids=new Set(), slugs=new Set();
-  for (const event of file.events) {
-    fields(event,['id','slug','communitySlug','communityName','title','status','scheduleKind','startAt','endAt','eventDate','lineup']);
-    exact(identifier(event.id) && identifier(event.slug) && !ids.has(event.id) &&
-      !slugs.has(event.slug) && event.communitySlug===file.communitySlug, 'Invalid or duplicate event');
-    ids.add(event.id); slugs.add(event.slug);
-    exact(event.status==='scheduled' && label(event.communityName,160) && label(event.title), 'Invalid event details');
-    const dated=event.scheduleKind==='date_only';
-    exact((dated || event.scheduleKind==='timed') &&
-      ((!dated && event.eventDate===undefined) || day(event.eventDate)), 'Invalid schedule');
-    interval(event,!dated);
-    exact(Array.isArray(event.lineup) && event.lineup.length<=64, 'Invalid set list');
-    for (const set of event.lineup) {
-      fields(set,['displayLabel','position','startAt','endAt']);
-      exact(label(set.displayLabel) && Number.isSafeInteger(set.position) && set.position>=0, 'Invalid set');
-      interval(set);
-    }
-  }
+  validateEvents(file.events,file.communitySlug);
   return file;
 }
 export function fit(w, h, maxW, maxH) {
@@ -102,43 +111,53 @@ export function archivePlan(art) {
   }
   return {width,height,tiles,prints};
 }
+function validateGroupIdentity(g,codes,slots) {
+  exact(typeof g.code === 'string' && /^[A-Z0-9]{4,10}$/.test(g.code) && !codes.has(g.code), 'Invalid or duplicate group code');
+  codes.add(g.code);
+  exact(typeof g.name === 'string' && g.name.trim().length && g.name.length<=48 && !/[<>\u0000-\u001f]/.test(g.name), 'Invalid group name');
+  exact(Number.isInteger(g.slot) && g.slot>=1 && g.slot<=MAX_GROUPS && !slots.has(g.slot),'Group slot must be unique');
+  slots.add(g.slot);
+  exact(typeof g.revision === 'string' && /^[0-9A-F]{24}$/.test(g.revision),'Invalid revision');
+}
+function validateLineupReference(g) {
+  const {bank,communitySlug,revision} = g.lineup;
+  exact(Number.isInteger(bank) && Math.ceil(bank/2)===g.slot, 'Lineup outside its group');
+  exact(identifier(communitySlug) && typeof revision === 'string' && /^[0-9A-F]{24}$/.test(revision), 'Invalid lineup reference');
+}
+const dimension=i=>Number.isInteger(i) && i>=0 && i<=2048;
+function validateImages(g) {
+  for(const ref of [g.featured,g.gallery]) {
+    exact(Array.isArray(ref) && ref.length===3 && ref.every(dimension),'Invalid image header');
+    const [bank,w,h] = ref;
+    exact(bank===0 ? !w && !h : Math.ceil(bank/2)===g.slot && w>0 && h>0, 'Image outside its group');
+  }
+  exact(g.featured[1]<=1536 && g.featured[2]<=1536,'Feature exceeds the display limit');
+  exact(!g.featured[0] || !g.gallery[0] || g.featured[0]===g.gallery[0],'Inconsistent art banks');
+}
+function validatePrints(rec,gallery,layout) {
+  exact(Array.isArray(rec) && rec.length===4*(layout.slots.length-1) && rec.every(dimension), 'Invalid print list');
+  const usedRects = [];
+  for(let i=0;i<rec.length;i+=4) {
+    const [x,y,w,h]=rec.slice(i,i+4);
+    if (!(x+y+w+h)) continue;
+    exact(w>0 && h>0 && x+w<=gallery[1] && y+h<=gallery[2], 'Print outside gallery');
+    exact(!usedRects.some(r=>x<r.x+r.w && x+w>r.x && y<r.y+r.h && y+h>r.y), 'Prints overlap');
+    usedRects.push({x,y,w,h});
+  }
+  exact(!!gallery[0]===!!usedRects.length,'Empty gallery mismatch');
+}
 // A group can publish only within a connection already granted by the venue.
 // This builds a validated public snapshot. Authentication and asset lookups
 // happen on the server, never from client-provided role or visibility flags.
 export function validate(doc, layout) {
   exact(doc.version === 1 && doc.display === layout.key, 'Wrong display');
   exact(Array.isArray(doc.groups) && doc.groups.length<=MAX_GROUPS, 'Invalid group list');
-  const used = new Set(), codes = new Set();
+  const slots = new Set(), codes = new Set();
   for(const g of doc.groups) {
-    exact(typeof g.code === 'string' && /^[A-Z0-9]{4,10}$/.test(g.code) && !codes.has(g.code), 'Invalid or duplicate group code');
-    codes.add(g.code);
-    exact(typeof g.name === 'string' && g.name.trim().length && g.name.length<=48 && !/[<>\u0000-\u001f]/.test(g.name), 'Invalid group name');
-    exact(Number.isInteger(g.slot) && g.slot>=1 && g.slot<=MAX_GROUPS && !used.has(g.slot),'Group slot must be unique');
-    used.add(g.slot);
-    exact(typeof g.revision === 'string' && /^[0-9A-F]{24}$/.test(g.revision),'Invalid revision');
-    if (g.lineup !== undefined) {
-      const {bank,communitySlug,revision} = g.lineup;
-      exact(Number.isInteger(bank) && Math.ceil(bank/2)===g.slot, 'Lineup outside its group');
-      exact(identifier(communitySlug) && typeof revision === 'string' && /^[0-9A-F]{24}$/.test(revision), 'Invalid lineup reference');
-    }
-    for(const ref of [g.featured,g.gallery]) {
-      exact(Array.isArray(ref) && ref.length===3 && ref.every(i=>Number.isInteger(i) && i>=0 && i<=2048),'Invalid image header');
-      const [bank,w,h] = ref;
-      exact(bank===0 ? !w && !h : Math.ceil(bank/2)===g.slot && w>0 && h>0, 'Image outside its group');
-    }
-    exact(g.featured[1]<=1536 && g.featured[2]<=1536,'Feature exceeds the display limit');
-    exact(!g.featured[0] || !g.gallery[0] || g.featured[0]===g.gallery[0],'Inconsistent art banks');
-    const rec=g.prints;
-    exact(Array.isArray(rec) && rec.length===4*(layout.slots.length-1) && rec.every(i=>Number.isInteger(i)&&i>=0&&i<=2048), 'Invalid print list');
-    const usedRects = [];
-    for(let i=0;i<rec.length;i+=4) {
-      const [x,y,w,h]=rec.slice(i,i+4);
-      if (!(x+y+w+h)) continue;
-      exact(w>0 && h>0 && x+w<=g.gallery[1] && y+h<=g.gallery[2], 'Print outside gallery');
-      exact(!usedRects.some(r=>x<r.x+r.w && x+w>r.x && y<r.y+r.h && y+h>r.y), 'Prints overlap');
-      usedRects.push({x,y,w,h});
-    }
-    exact(!!g.gallery[0]===!!usedRects.length,'Empty gallery mismatch');
+    validateGroupIdentity(g,codes,slots);
+    if (g.lineup !== undefined) validateLineupReference(g);
+    validateImages(g);
+    validatePrints(g.prints,g.gallery,layout);
     exact(g.featured[0] || g.gallery[0] || g.lineup, 'Empty group');
   }
   return doc;
